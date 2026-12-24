@@ -1,0 +1,22 @@
+# Python environment & caches
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Audio stems, personal charts, and generated outputs
+samples/
+output/
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.mid
+*.pdf
+*.musicxml
+*.mxl
+*.mscz
+
+# Old prototype scripts
+spike1_detect.py
+transcribe_spike.py
