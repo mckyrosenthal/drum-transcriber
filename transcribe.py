@@ -59,6 +59,10 @@ class MeasureData:
     number: int
     # 16 sixteenth-note slots (0..15), each mapping drum_name -> confidence margin
     slots: list[dict[str, float]] = field(default_factory=lambda: [{} for _ in range(16)])
+    # Per-beat subdivision grid: 'straight' (4 slots), 'triplet_8' (3 slots), or 'triplet_16' (6 slots)
+    beat_modes: list[str] = field(default_factory=lambda: ["straight", "straight", "straight", "straight"])
+    # Optional triplet slots for beats where beat_modes[b] != 'straight'
+    triplet_beats: list[list[dict[str, float]] | None] = field(default_factory=lambda: [None, None, None, None])
     beat_times: list[float | None] = field(default_factory=lambda: [None, None, None, None])
     timing_errors: list[float] = field(default_factory=list)
     flag: str | None = None
@@ -66,10 +70,11 @@ class MeasureData:
     loose_hh_label: bool = False  # True only on the first bar of a Loose HH run
     section_label: str | None = None
     double_barline_right: bool = False
+    pickup_beats: int | None = None  # If set (1..3), emit as an implicit pickup bar (Bar 0)
 
     @property
     def is_empty(self) -> bool:
-        return all(len(s) == 0 for s in self.slots)
+        return all(len(s) == 0 for s in self.slots) and all(tb is None for tb in self.triplet_beats)
 
 
 def parse_moises_filename(audio_path: Path) -> tuple[str, float | None]:
@@ -235,15 +240,33 @@ def quantize_to_measures(
     beat_times: np.ndarray,
     strikes: list[DrumStrike],
     downbeat_phase: int,
+    from_full_mix: bool = False,
 ) -> list[MeasureData]:
     """Quantize strikes onto a 16th-note grid per 4/4 measure and flag off-grid bars."""
     aligned_beats = beat_times[downbeat_phase:]
     median_ibi = float(np.median(np.diff(aligned_beats)))
+
+    # Post-break phase self-consistency safety net (critical when running drum-only without --mix):
+    # If a long silent drum gap (>= 8 beats) caused the beat tracker to drift out of phase,
+    # snap the post-break beats to match the song's pre-break Kick/Snare beat-phase profile.
+    if not from_full_mix and len(aligned_beats) >= 24:
+        aligned_beats = _fix_post_break_phase(aligned_beats, strikes)
+
     beat_edges = np.append(aligned_beats, aligned_beats[-1] + median_ibi)
 
-    first_downbeat = float(aligned_beats[0])
-    leading_bars = int(round(first_downbeat / (4.0 * median_ibi)))
-    measures: list[MeasureData] = [MeasureData(number=i + 1) for i in range(leading_bars)]
+    measures: list[MeasureData] = []
+    if from_full_mix:
+        # Full mix tracks beats from t=0: any beats before downbeat_phase form an explicit pickup bar
+        if downbeat_phase > 0:
+            measures.append(MeasureData(number=0, pickup_beats=downbeat_phase))
+        leading_bars = 0
+        bar_offset = len(measures)
+    else:
+        # Drum-only stem is silent during guitar intros: estimate leading rest bars from first downbeat
+        first_downbeat = float(aligned_beats[0])
+        leading_bars = int(round(first_downbeat / (4.0 * median_ibi)))
+        measures.extend(MeasureData(number=i + 1) for i in range(leading_bars))
+        bar_offset = leading_bars
 
     n_played_bars = (len(aligned_beats) + 3) // 4
     for b in range(n_played_bars):
@@ -254,37 +277,110 @@ def quantize_to_measures(
                 m.beat_times[beat_in_bar] = float(aligned_beats[bi])
         measures.append(m)
 
+    # Group strikes by beat first so we can run per-beat straight-16th vs. triplet model selection
+    beat_strikes: list[list[tuple[float, DrumStrike]]] = [[] for _ in range(len(aligned_beats))]
     for s in strikes:
         beat_idx = int(np.searchsorted(beat_edges, s.time, side="right")) - 1
         if beat_idx < 0:
             if aligned_beats[0] - s.time <= 0.12:
                 beat_idx = 0
+                frac = 0.0
             else:
                 continue
-        if beat_idx >= len(aligned_beats):
+        elif beat_idx >= len(aligned_beats):
             continue
+        else:
+            b_start = beat_edges[beat_idx]
+            b_end = beat_edges[beat_idx + 1]
+            frac = (s.time - b_start) / max(b_end - b_start, 1e-6)
+            if frac > 0.93 and beat_idx + 1 < len(aligned_beats):
+                beat_idx += 1
+                frac = 0.0
+            else:
+                frac = max(0.0, min(frac, 0.999))
+        beat_strikes[beat_idx].append((frac, s))
 
-        b_start = beat_edges[beat_idx]
-        b_end = beat_edges[beat_idx + 1]
-        frac = (s.time - b_start) / max(b_end - b_start, 1e-6)
-        slot_float = frac * 4.0
-        nearest_slot = int(round(slot_float))
-        err_16th = abs(slot_float - nearest_slot)
+    # Pass 1: Score every beat independently (strict straight-16th prior)
+    beat_info: dict[tuple[int, int], tuple[list[tuple[float, DrumStrike]], int, float, float, float]] = {}
+    for beat_idx, items in enumerate(beat_strikes):
+        if not items:
+            continue
+        bar_idx = bar_offset + (beat_idx // 4)
+        beat_in_bar = beat_idx % 4
+        if bar_idx >= len(measures):
+            continue
+        m = measures[bar_idx]
 
-        if nearest_slot == 4:
-            beat_idx += 1
-            nearest_slot = 0
-            if beat_idx >= len(aligned_beats):
-                continue
+        sorted_fracs = sorted(f for f, _ in items)
+        onsets = [sorted_fracs[0]]
+        for f in sorted_fracs[1:]:
+            if f - onsets[-1] > 0.045:
+                onsets.append(f)
+            else:
+                onsets[-1] = 0.5 * (onsets[-1] + f)
 
-        bar_idx = leading_bars + (beat_idx // 4)
-        slot_in_bar = (beat_idx % 4) * 4 + nearest_slot
-        if bar_idx < len(measures):
-            m = measures[bar_idx]
-            prev_conf = m.slots[slot_in_bar].get(s.drum, -1.0)
-            if s.confidence > prev_conf:
+        mode = "straight"
+        err_s = err_t8 = err_t16 = 0.0
+        if len(onsets) >= 3:
+            arr = np.array(onsets)
+            err_s = float(np.sqrt(np.mean((arr - np.round(arr * 4.0) / 4.0) ** 2)))
+            err_t8 = float(np.sqrt(np.mean((arr - np.round(arr * 3.0) / 3.0) ** 2)))
+            err_t16 = float(np.sqrt(np.mean((arr - np.round(arr * 6.0) / 6.0) ** 2)))
+
+            if len(onsets) == 3 and err_s > 0.055 and err_t8 < 0.055 and err_t8 < 0.55 * err_s:
+                slots_t8 = {int(round(f * 3.0)) for f in arr}
+                if slots_t8 & {1, 2}:
+                    mode = "triplet_8"
+            elif len(onsets) >= 4 and err_s > 0.050 and err_t16 < 0.045 and err_t16 < 0.55 * err_s:
+                mode = "triplet_16"
+
+        m.beat_modes[beat_in_bar] = mode
+        beat_info[(bar_idx, beat_in_bar)] = (items, len(onsets), err_s, err_t8, err_t16)
+
+    # Pass 2: Adjacent-beat triplet continuity (relax margin to 0.90x next to a confident triplet beat,
+    # while never overriding a beat that genuinely fits straight 16ths better)
+    for bar_idx, m in enumerate(measures):
+        if all(bm == "straight" for bm in m.beat_modes):
+            continue
+        for _ in range(2):
+            for b in range(4):
+                if m.beat_modes[b] != "straight" or (bar_idx, b) not in beat_info:
+                    continue
+                neighbors = [m.beat_modes[nb] for nb in (b - 1, b + 1) if 0 <= nb < 4 and m.beat_modes[nb] != "straight"]
+                if not neighbors:
+                    continue
+                target_mode = neighbors[0]
+                _, n_onsets, err_s, err_t8, err_t16 = beat_info[(bar_idx, b)]
+                if target_mode == "triplet_8" and n_onsets == 3 and err_t8 < 0.080 and err_t8 < 0.90 * err_s:
+                    m.beat_modes[b] = "triplet_8"
+                elif target_mode == "triplet_16" and n_onsets >= 4 and err_t16 < 0.075 and err_t16 < 0.90 * err_s:
+                    m.beat_modes[b] = "triplet_16"
+
+    # Populate straight 16th slots + chosen triplet slots and compute timing residuals
+    for (bar_idx, beat_in_bar), (items, _, _, _, _) in beat_info.items():
+        m = measures[bar_idx]
+        mode = m.beat_modes[beat_in_bar]
+
+        for frac, s in items:
+            slot_16 = min(int(round(frac * 4.0)), 3)
+            slot_in_bar = beat_in_bar * 4 + slot_16
+            if s.confidence > m.slots[slot_in_bar].get(s.drum, -1.0):
                 m.slots[slot_in_bar][s.drum] = s.confidence
-            m.timing_errors.append(err_16th)
+
+        if mode == "straight":
+            for frac, _ in items:
+                slot_float = frac * 4.0
+                m.timing_errors.append(abs(slot_float - round(slot_float)))
+        else:
+            n_sub = 3 if mode == "triplet_8" else 6
+            t_slots: list[dict[str, float]] = [{} for _ in range(n_sub)]
+            for frac, s in items:
+                slot_float = frac * n_sub
+                sub_i = min(int(round(slot_float)), n_sub - 1)
+                if s.confidence > t_slots[sub_i].get(s.drum, -1.0):
+                    t_slots[sub_i][s.drum] = s.confidence
+                m.timing_errors.append(abs(slot_float - round(slot_float)))
+            m.triplet_beats[beat_in_bar] = t_slots
 
     for m in measures:
         if not m.timing_errors:
@@ -297,15 +393,86 @@ def quantize_to_measures(
     return measures
 
 
-def apply_ostinato_prior(measures: list[MeasureData], probs: np.ndarray) -> int:
-    """Fill isolated quarter-rest gaps inside a steady 4-beat hi-hat/cymbal ostinato (marked orange)."""
+def _fix_post_break_phase(aligned_beats: np.ndarray, strikes: list[DrumStrike]) -> np.ndarray:
+    """Re-align beat phase after any >= 8-beat drum silence using the song's pre-break Kick/Snare profile."""
+    n_beats = len(aligned_beats)
+    beat_has_drum = np.zeros(n_beats, dtype=bool)
+    beat_kick = np.zeros(n_beats, dtype=float)
+    beat_snare = np.zeros(n_beats, dtype=float)
+
+    for s in strikes:
+        idx = int(np.argmin(np.abs(aligned_beats - s.time)))
+        if abs(aligned_beats[idx] - s.time) <= 0.09:
+            beat_has_drum[idx] = True
+            if s.drum == "kick":
+                beat_kick[idx] += 1.0
+            elif s.drum == "snare":
+                beat_snare[idx] += 1.0
+
+    # Find silent runs of >= 8 beats that happen after at least 16 beats of drums
+    first_active = int(np.argmax(beat_has_drum))
+    i = first_active + 16
+    beats = aligned_beats.copy()
+
+    while i < n_beats - 16:
+        if not beat_has_drum[i]:
+            j = i
+            while j < n_beats and not beat_has_drum[j]:
+                j += 1
+            if j - i >= 8 and j < n_beats - 12:
+                # Build pre-break Kick/Snare phase profile (normalized 4-beat vectors)
+                pre_k = np.array([beat_kick[first_active:i][p::4].sum() for p in range(4)])
+                pre_s = np.array([beat_snare[first_active:i][p::4].sum() for p in range(4)])
+                # Build post-break profile (next 32 beats or until next break)
+                post_end = min(n_beats, j + 48)
+                post_k = np.array([beat_kick[j:post_end][(p - (j % 4)) % 4 :: 4].sum() for p in range(4)])
+                post_s = np.array([beat_snare[j:post_end][(p - (j % 4)) % 4 :: 4].sum() for p in range(4)])
+
+                if pre_s.sum() >= 6 and post_s.sum() >= 4:
+                    pre_vec = np.concatenate([pre_k / (pre_k.sum() + 1e-6), 1.5 * pre_s / (pre_s.sum() + 1e-6)])
+                    post_vec = np.concatenate([post_k / (post_k.sum() + 1e-6), 1.5 * post_s / (post_s.sum() + 1e-6)])
+                    scores = [
+                        float(np.dot(pre_vec, np.concatenate([np.roll(post_vec[:4], -sh), np.roll(post_vec[4:], -sh)])))
+                        for sh in range(4)
+                    ]
+                    best_shift = int(np.argmax(scores))
+                    if best_shift != 0 and scores[best_shift] > scores[0] + 0.25:
+                        # Drop best_shift silent beats from inside the break so post-break snaps back into phase
+                        drop_start = i
+                        drop_end = i + best_shift
+                        beats = np.concatenate([beats[:drop_start], beats[drop_end:]])
+                        beat_has_drum = np.concatenate([beat_has_drum[:drop_start], beat_has_drum[drop_end:]])
+                        beat_kick = np.concatenate([beat_kick[:drop_start], beat_kick[drop_end:]])
+                        beat_snare = np.concatenate([beat_snare[:drop_start], beat_snare[drop_end:]])
+                        n_beats = len(beats)
+                        j -= best_shift
+            i = j + 16
+        else:
+            i += 1
+
+    return beats
+
+
+def apply_ostinato_prior(measures: list[MeasureData], probs: np.ndarray) -> tuple[int, int]:
+    """Recover missed right-hand hits using evidence-gated quarter-note and 8th-note ostinato priors (orange)."""
     cym_hh = {"closed_hh", "open_hh", "ride", "crash"}
-    filled = 0
+    q_filled = 0
+    e_filled = 0
     hh_idx = list(LABELS_5).index(42)
     cym_idx = list(LABELS_5).index(49)
 
+    def _dominant_rh(bar_list: list[MeasureData]) -> str:
+        counts: dict[str, int] = {}
+        for bar in bar_list:
+            for slot in bar.slots:
+                for d in slot:
+                    if d in ("closed_hh", "open_hh", "ride"):
+                        counts[d] = counts.get(d, 0) + 1
+        return max(counts, key=counts.get) if counts else "closed_hh"
+
+    # 1. Quarter-note ostinato prior: fill isolated empty quarter-rest beat when 3/4 beats have HH/cymbal
     for m in measures:
-        if m.is_empty:
+        if m.is_empty or m.pickup_beats is not None:
             continue
         beat_has_cym = [bool(set(m.slots[b * 4].keys()) & cym_hh) for b in range(4)]
         if sum(beat_has_cym) != 3:
@@ -329,16 +496,65 @@ def apply_ostinato_prior(measures: list[MeasureData], probs: np.ndarray) -> int:
         )
 
         if weak_prob >= 0.04 or prev_had_wash:
-            ostinato_counts: dict[str, int] = {}
-            for slot in m.slots:
-                for d in slot:
-                    if d in ("closed_hh", "open_hh", "ride"):
-                        ostinato_counts[d] = ostinato_counts.get(d, 0) + 1
-            fill_drum = max(ostinato_counts, key=ostinato_counts.get) if ostinato_counts else "closed_hh"
-            m.slots[missing_b * 4][fill_drum] = 0.01
-            filled += 1
+            m.slots[missing_b * 4][_dominant_rh([m])] = 0.01
+            q_filled += 1
 
-    return filled
+    # 2. Evidence-gated 8th-note right-hand continuity prior:
+    # When a bar sits inside an active 8th-note HH/ride groove, lower the ADTOF threshold (0.22 -> 0.06)
+    # on missing 8th-note slots (skipping 1& after a Beat-1 crash, which drummers commonly let ring).
+    eighth_counts = [
+        sum(1 for s in range(0, 16, 2) if set(m.slots[s].keys()) & cym_hh)
+        for m in measures
+    ]
+    for idx, m in enumerate(measures):
+        if m.is_empty or m.pickup_beats is not None:
+            continue
+        # Skip tom-heavy bars / fills
+        if sum(1 for s in m.slots if "tom" in s) >= 3:
+            continue
+        # Require at least 4 eighth-note RH hits in this bar AND an active 8th-note groove (>=6/8) nearby
+        nbr_max = max(
+            eighth_counts[j]
+            for j in range(max(0, idx - 2), min(len(measures), idx + 3))
+        )
+        if eighth_counts[idx] < 4 or nbr_max < 6:
+            continue
+
+        local_bars = [measures[j] for j in range(max(0, idx - 1), min(len(measures), idx + 2)) if not measures[j].is_empty]
+        fill_drum = _dominant_rh(local_bars)
+
+        for b in range(4):
+            if m.beat_modes[b] != "straight":
+                continue
+            bt = m.beat_times[b]
+            if bt is None:
+                continue
+            # Estimate beat duration from next beat (or previous beat)
+            if b < 3 and m.beat_times[b + 1] is not None:
+                ibi = m.beat_times[b + 1] - bt
+            elif b > 0 and m.beat_times[b - 1] is not None:
+                ibi = bt - m.beat_times[b - 1]
+            else:
+                continue
+
+            for sub in (0, 2):  # downbeat and '&' of the beat
+                slot_i = b * 4 + sub
+                if set(m.slots[slot_i].keys()) & cym_hh:
+                    continue
+                # Respect Beat-1 crash ringing through 1&
+                if slot_i == 2 and "crash" in m.slots[0]:
+                    continue
+                t_slot = bt + (sub / 4.0) * ibi
+                f0 = max(0, int(round((t_slot - 0.035) * 100)))
+                f1 = min(probs.shape[0], int(round((t_slot + 0.035) * 100)) + 1)
+                if f1 <= f0:
+                    continue
+                weak_prob = float(max(np.max(probs[f0:f1, hh_idx]), np.max(probs[f0:f1, cym_idx])))
+                if weak_prob >= 0.06:
+                    m.slots[slot_i][fill_drum] = 0.01
+                    e_filled += 1
+
+    return q_filled, e_filled
 
 
 def mark_loose_hihat_runs(measures: list[MeasureData]) -> None:
@@ -471,31 +687,54 @@ def _dur_to_type_and_dots(dur_16ths: int) -> tuple[str, int]:
     raise ValueError(f"Unsupported beat-local duration: {dur_16ths}")
 
 
-def _append_rest(measure_el: ET.Element, dur_16ths: int) -> None:
-    if dur_16ths == 3:
-        _append_rest(measure_el, 2)
-        _append_rest(measure_el, 1)
-        return
-    note_type, dots = _dur_to_type_and_dots(dur_16ths)
+def _append_rest(
+    measure_el: ET.Element,
+    dur_divs: int,
+    note_type: str | None = None,
+    dots: int = 0,
+    time_mod: tuple[int, int] | None = None,
+    tuplet_tag: str | None = None,
+) -> None:
+    """Append rest element(s) with <divisions>=12 (12 divs per quarter note)."""
+    if note_type is None:
+        # Straight 16th-based rest duration in divisions (3, 6, 9, 12)
+        if dur_divs == 9:
+            _append_rest(measure_el, 6)
+            _append_rest(measure_el, 3)
+            return
+        note_type, dots = _dur_to_type_and_dots(dur_divs // 3)
     n = ET.SubElement(measure_el, "note")
     ET.SubElement(n, "rest")
-    ET.SubElement(n, "duration").text = str(dur_16ths)
+    ET.SubElement(n, "duration").text = str(dur_divs)
     ET.SubElement(n, "voice").text = "1"
     ET.SubElement(n, "type").text = note_type
     for _ in range(dots):
         ET.SubElement(n, "dot")
+    if time_mod is not None:
+        tm = ET.SubElement(n, "time-modification")
+        ET.SubElement(tm, "actual-notes").text = str(time_mod[0])
+        ET.SubElement(tm, "normal-notes").text = str(time_mod[1])
+    if tuplet_tag is not None:
+        notations = ET.SubElement(n, "notations")
+        t_attrib = {"type": tuplet_tag}
+        if tuplet_tag == "start":
+            t_attrib["bracket"] = "yes"
+        ET.SubElement(notations, "tuplet", t_attrib)
 
 
 def _append_drum_chord(
     measure_el: ET.Element,
     drum_confs: dict[str, float],
-    dur_16ths: int,
+    dur_divs: int,
+    note_type: str,
+    dots: int = 0,
     beam1: str | None = None,
     beam2: str | None = None,
     suppress_open_mark: bool = False,
+    time_mod: tuple[int, int] | None = None,
+    tuplet_tag: str | None = None,
 ) -> tuple[int, int]:
-    """Append a single-voice stem-up chord of drum notes; returns (total_notes, colored_notes)."""
-    note_type, dots = _dur_to_type_and_dots(dur_16ths)
+    """Append a single-voice stem-up chord of drum notes (<divisions>=12); returns (total, colored)."""
     ordered = [d for d in DRUM_ORDER if d in drum_confs]
     colored = 0
 
@@ -513,12 +752,16 @@ def _append_drum_chord(
         unp = ET.SubElement(n, "unpitched")
         ET.SubElement(unp, "display-step").text = spec["step"]
         ET.SubElement(unp, "display-octave").text = spec["octave"]
-        ET.SubElement(n, "duration").text = str(dur_16ths)
+        ET.SubElement(n, "duration").text = str(dur_divs)
         ET.SubElement(n, "instrument", id=spec["id"])
         ET.SubElement(n, "voice").text = "1"
         ET.SubElement(n, "type").text = note_type
         for _ in range(dots):
             ET.SubElement(n, "dot")
+        if time_mod is not None:
+            tm = ET.SubElement(n, "time-modification")
+            ET.SubElement(tm, "actual-notes").text = str(time_mod[0])
+            ET.SubElement(tm, "normal-notes").text = str(time_mod[1])
         ET.SubElement(n, "stem").text = "up"
         if spec["notehead"]:
             ET.SubElement(n, "notehead").text = spec["notehead"]
@@ -529,12 +772,93 @@ def _append_drum_chord(
             if beam2:
                 b2 = ET.SubElement(n, "beam", number="2")
                 b2.text = beam2
-        if spec["open_mark"] and not suppress_open_mark:
+
+        need_open = spec["open_mark"] and not suppress_open_mark
+        need_tuplet = idx == 0 and tuplet_tag is not None
+        if need_open or need_tuplet:
             notations = ET.SubElement(n, "notations")
-            tech = ET.SubElement(notations, "technical")
-            ET.SubElement(tech, "open-string")
+            if need_tuplet:
+                t_attrib = {"type": tuplet_tag}
+                if tuplet_tag == "start":
+                    t_attrib["bracket"] = "yes"
+                ET.SubElement(notations, "tuplet", t_attrib)
+            if need_open:
+                tech = ET.SubElement(notations, "technical")
+                ET.SubElement(tech, "open-string")
 
     return len(ordered), colored
+
+
+def _append_triplet_group(
+    measure_el: ET.Element,
+    group_slots: list[dict[str, float]],
+    slot_divs: int,
+    base_type: str,
+    double_type: str,
+    suppress_open_mark: bool,
+) -> tuple[int, int]:
+    """Emit a 3-slot triplet group (either 8th triplets of 4 divs or 16th triplets of 2 divs)."""
+    occupied = [i for i, s in enumerate(group_slots) if s]
+    total_divs = slot_divs * 3  # 12 for 8th triplet, 6 for 16th triplet
+
+    if not occupied:
+        _append_rest(measure_el, total_divs, note_type=double_type if slot_divs == 2 else "quarter")
+        return 0, 0
+
+    # If only slot 0 is occupied, emit a plain non-triplet note (quarter for 8th-trip, eighth for 16th-trip)
+    if occupied == [0]:
+        plain_type = "quarter" if slot_divs == 4 else "eighth"
+        return _append_drum_chord(
+            measure_el,
+            group_slots[0],
+            total_divs,
+            note_type=plain_type,
+            suppress_open_mark=suppress_open_mark,
+        )
+
+    # Build chronological sequence of (is_rest, slot_i, dur_slots) covering slots 0..2
+    seq: list[tuple[bool, int, int]] = []
+    if occupied[0] > 0:
+        seq.append((True, 0, occupied[0]))
+    for k, si in enumerate(occupied):
+        nxt = occupied[k + 1] if k + 1 < len(occupied) else 3
+        seq.append((False, si, nxt - si))
+
+    # Beam consecutive base_type notes (dur_slots == 1) inside this triplet group
+    beam_indices = [idx for idx, (is_r, _, d) in enumerate(seq) if not is_r and d == 1]
+    tot_n = 0
+    col_n = 0
+
+    for idx, (is_r, si, d_slots) in enumerate(seq):
+        t_tag = "start" if idx == 0 else ("stop" if idx == len(seq) - 1 else None)
+        n_type = base_type if d_slots == 1 else double_type
+        d_divs = d_slots * slot_divs
+        if is_r:
+            _append_rest(measure_el, d_divs, note_type=n_type, time_mod=(3, 2), tuplet_tag=t_tag)
+        else:
+            b1 = None
+            b2 = None
+            if len(beam_indices) >= 2 and idx in beam_indices:
+                pos = beam_indices.index(idx)
+                b_val = "begin" if pos == 0 else ("end" if pos == len(beam_indices) - 1 else "continue")
+                b1 = b_val
+                if base_type == "16th":
+                    b2 = b_val
+            nt, nc = _append_drum_chord(
+                measure_el,
+                group_slots[si],
+                d_divs,
+                note_type=n_type,
+                beam1=b1,
+                beam2=b2,
+                suppress_open_mark=suppress_open_mark,
+                time_mod=(3, 2),
+                tuplet_tag=t_tag,
+            )
+            tot_n += nt
+            col_n += nc
+
+    return tot_n, col_n
 
 
 def write_musicxml(
@@ -577,7 +901,10 @@ def write_musicxml(
     bars_on_line = 0
 
     for m_idx, m in enumerate(measures):
-        m_el = ET.SubElement(part, "measure", number=str(m.number))
+        m_attrib = {"number": str(m.number)}
+        if m.pickup_beats is not None:
+            m_attrib["implicit"] = "yes"
+        m_el = ET.SubElement(part, "measure", m_attrib)
 
         # Distance until next section boundary (or end of piece)
         next_sec = min((s for s in section_starts if s > m_idx), default=len(measures))
@@ -590,11 +917,13 @@ def write_musicxml(
         if force_break:
             ET.SubElement(m_el, "print", {"new-system": "yes"})
             bars_on_line = 0
-        bars_on_line += 1
+        # Don't count an implicit pickup bar toward the 4-bar line limit
+        if m.pickup_beats is None:
+            bars_on_line += 1
 
         if m_idx == 0:
             attrs = ET.SubElement(m_el, "attributes")
-            ET.SubElement(attrs, "divisions").text = "4"
+            ET.SubElement(attrs, "divisions").text = "12"  # LCM(4, 3) supports straight 16ths + 8th/16th triplets
             key = ET.SubElement(attrs, "key")
             ET.SubElement(key, "fifths").text = "0"
             time_el = ET.SubElement(attrs, "time")
@@ -626,22 +955,49 @@ def write_musicxml(
             dtype = ET.SubElement(direction, "direction-type")
             ET.SubElement(dtype, "words", color=LOW_CONF_COLOR).text = m.flag
 
-        if m.is_empty:
+        if m.pickup_beats is not None:
+            # Emit exact pickup rest duration (1, 2, or 3 quarter rests = 12 divs each)
+            for _ in range(m.pickup_beats):
+                _append_rest(m_el, 12)
+        elif m.is_empty:
             n = ET.SubElement(m_el, "note")
             ET.SubElement(n, "rest", measure="yes")
-            ET.SubElement(n, "duration").text = "16"
+            ET.SubElement(n, "duration").text = "48"
             ET.SubElement(n, "voice").text = "1"
         else:
             for beat in range(4):
+                mode = m.beat_modes[beat]
+                t_slots = m.triplet_beats[beat]
+
+                if mode == "triplet_8" and t_slots is not None:
+                    nt, nc = _append_triplet_group(
+                        m_el, t_slots, slot_divs=4, base_type="eighth", double_type="quarter",
+                        suppress_open_mark=m.is_loose_hh,
+                    )
+                    total_notes += nt
+                    colored_notes += nc
+                    continue
+
+                if mode == "triplet_16" and t_slots is not None:
+                    # Two consecutive 3-note 16th-note triplets (6 divs + 6 divs = 12 divs)
+                    for half in (0, 3):
+                        nt, nc = _append_triplet_group(
+                            m_el, t_slots[half : half + 3], slot_divs=2, base_type="16th", double_type="eighth",
+                            suppress_open_mark=m.is_loose_hh,
+                        )
+                        total_notes += nt
+                        colored_notes += nc
+                    continue
+
                 beat_slots = m.slots[beat * 4 : (beat + 1) * 4]
                 occupied = [i for i, s in enumerate(beat_slots) if s]
 
                 if not occupied:
-                    _append_rest(m_el, 4)
+                    _append_rest(m_el, 12)
                     continue
 
                 if occupied[0] > 0:
-                    _append_rest(m_el, occupied[0])
+                    _append_rest(m_el, occupied[0] * 3)
 
                 events: list[tuple[int, int]] = []
                 for k, slot_i in enumerate(occupied):
@@ -675,10 +1031,13 @@ def write_musicxml(
                             else:
                                 b2 = "backward hook"
 
+                    n_type, dots = _dur_to_type_and_dots(dur)
                     n_tot, n_col = _append_drum_chord(
                         m_el,
                         beat_slots[slot_i],
-                        dur,
+                        dur * 3,
+                        note_type=n_type,
+                        dots=dots,
                         beam1=b1,
                         beam2=b2,
                         suppress_open_mark=m.is_loose_hh,
@@ -708,6 +1067,12 @@ def main() -> None:
         description="Transcribe an isolated drum stem (.wav/.mp3) to a MuseScore 3 .musicxml draft."
     )
     parser.add_argument("audio", type=Path, help="Path to isolated drum stem (.wav or .mp3)")
+    parser.add_argument(
+        "--mix",
+        type=Path,
+        default=None,
+        help="Optional full-song mix (.mp3/.wav) for beat tracking through drum-free intros & breakdowns",
+    )
     parser.add_argument("--out", type=Path, default=None, help="Output .musicxml path")
     parser.add_argument("--title", type=str, default=None, help="Chart title")
     parser.add_argument("--bpm-hint", type=float, default=None, help="Optional BPM hint (auto-read from Moises filename)")
@@ -723,6 +1088,15 @@ def main() -> None:
     title = args.title or f"{auto_title} (Auto Draft)"
     bpm_hint = args.bpm_hint or auto_bpm or 90.0
 
+    # Auto-detect matching full mix in the same folder if --mix wasn't explicitly passed
+    mix_path = args.mix
+    if mix_path is None:
+        for ext in (".mp3", ".wav", ".m4a", ".flac"):
+            cand = args.audio.parent / f"{auto_title}{ext}"
+            if cand.exists() and cand.resolve() != args.audio.resolve():
+                mix_path = cand
+                break
+
     if args.out is None:
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", auto_title).strip("_").lower()
         out_path = Path("output") / f"{safe_name}_draft.musicxml"
@@ -730,30 +1104,35 @@ def main() -> None:
         out_path = args.out
 
     t0 = time.perf_counter()
-    print(f"Audio: {args.audio.name}")
+    print(f"Drum stem: {args.audio.name}")
+    if mix_path is not None:
+        print(f"Beat-track mix: {mix_path.name} ({'from --mix' if args.mix else 'auto-detected'})")
     print(f"BPM hint: {bpm_hint:.1f} ({'from CLI' if args.bpm_hint else 'auto-parsed from filename' if auto_bpm else 'default'})")
 
     strikes, probs = detect_drums(args.audio)
-    tempo, beat_times = track_beats(args.audio, strikes, bpm_hint=bpm_hint)
+    beat_source = mix_path if mix_path is not None else args.audio
+    tempo, beat_times = track_beats(beat_source, strikes, bpm_hint=bpm_hint)
     median_ibi = float(np.median(np.diff(beat_times)))
 
     strikes = classify_hihat_open_closed(args.audio, strikes)
     strikes = classify_crash_vs_ride(strikes, median_ibi)
 
     phase = find_downbeat_phase(beat_times, strikes)
-    measures = quantize_to_measures(beat_times, strikes, phase)
-    prior_filled = apply_ostinato_prior(measures, probs)
+    measures = quantize_to_measures(beat_times, strikes, phase, from_full_mix=(mix_path is not None))
+    q_filled, e_filled = apply_ostinato_prior(measures, probs)
     mark_loose_hihat_runs(measures)
     sections = detect_sections(measures)
 
     total_notes, colored_notes = write_musicxml(measures, tempo, title, args.template, out_path)
 
     flagged = [m.number for m in measures if m.flag]
+    triplet_bars = sorted({m.number for m in measures if any(bm != "straight" for bm in m.beat_modes)})
     intro_rests = next((i for i, m in enumerate(measures) if not m.is_empty), 0)
     pct_colored = 100.0 * colored_notes / max(total_notes, 1)
 
     print(f"Detected tempo: ~{tempo:.1f} BPM | {len(measures)} bars ({intro_rests} intro rest bars)")
-    print(f"Ostinato prior filled: {prior_filled} quarter-rest gaps | Orange notes: {colored_notes}/{total_notes} ({pct_colored:.1f}%)")
+    print(f"Ostinato prior recovered: {q_filled} quarter + {e_filled} eighth hits | Orange notes: {colored_notes}/{total_notes} ({pct_colored:.1f}%)")
+    print(f"Triplet bars detected ({len(triplet_bars)}): {triplet_bars}")
     print(f"Flagged rhythm bars ({len(flagged)}): {flagged}")
     print("Detected song form:")
     for start_bar, end_bar, lbl in sections:

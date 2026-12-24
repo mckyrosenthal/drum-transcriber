@@ -21,6 +21,8 @@ Drop a Moises drum stem (`.wav` or `.mp3`) into `samples/` and run:
 ```
 
 - Automatically parses the song title and BPM hint from Moises filenames (override with `--bpm-hint 120` or `--title "My Song"`).
+- **Full-mix beat tracking (auto-detected):** If a matching full-song `.mp3`/`.wav` sits in the same folder (or is passed via `--mix`), it tracks beats on the full mix so intros, pickup bars, and long drum-free breakdowns stay locked in phase, while drum transcription stays strictly on the isolated drum stem.
+- Detects straight 16ths plus **8th-note and 16th-note triplets**, **open vs. closed hi-hat**, **crash vs. ride**, and **evidence-gated right-hand continuity**.
 - Writes `output/<song>_draft.musicxml` ready to open in MuseScore 3.
 - **Visual cues in MuseScore 3:**
   - Bold **`Section A / B / C`** labels + double barlines + line breaks on detected groove shifts.
