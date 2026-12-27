@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import re
+import shutil
+import subprocess
 import time
 import zipfile
 import xml.etree.ElementTree as ET
@@ -616,37 +618,164 @@ def _measure_texture(m: MeasureData) -> np.ndarray:
     return np.array([n_closed * 1.4, n_open * 1.4, n_ride * 1.6, n_tom * 1.5, n_kick * 0.6, n_snare * 0.6])
 
 
-def detect_sections(measures: list[MeasureData]) -> list[tuple[int, int, str]]:
-    """Detect groove-change section boundaries, add double barlines + Section A/B/C labels."""
+def _measure_positional_drums(m: MeasureData) -> np.ndarray:
+    """36-dim positional drum vector: 16-slot Kick + 16-slot Snare + 4-dim cymbal/HH/tom texture."""
+    vec = np.zeros(36, dtype=float)
+    if m.is_empty:
+        return vec
+    for s_idx, slot in enumerate(m.slots):
+        if "kick" in slot:
+            vec[s_idx] = 1.0
+        if "snare" in slot:
+            vec[16 + s_idx] = 1.6  # backbeat placement shifts (e.g. Beat 4 -> & of 3) change feel strongly
+    vec[32] = sum(1 for s in m.slots if "closed_hh" in s) / 8.0 * 1.1
+    vec[33] = sum(1 for s in m.slots if "open_hh" in s) / 8.0 * 1.4
+    vec[34] = sum(1 for s in m.slots if "ride" in s) / 8.0 * 1.5
+    vec[35] = sum(1 for s in m.slots if "tom" in s) / 8.0 * 1.2
+    return vec
+
+
+def _cosine_dist(a: np.ndarray, b: np.ndarray) -> float:
+    na = float(np.linalg.norm(a))
+    nb = float(np.linalg.norm(b))
+    if na < 1e-6 and nb < 1e-6:
+        return 0.0
+    if na < 1e-6 or nb < 1e-6:
+        return 1.0
+    return float(1.0 - np.dot(a, b) / (na * nb))
+
+
+def _extract_mix_bar_features(
+    mix_path: Path, measures: list[MeasureData]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute per-bar harmonic chroma (12-dim) and z-scored timbre+loudness (13-dim) from full mix."""
+    y, sr = librosa.load(str(mix_path), sr=22050, mono=True)
+    hop = 512
+    chroma = librosa.feature.chroma_cqt(y=y, sr=sr, hop_length=hop)
+    mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=13, hop_length=hop)[1:]  # skip c0
+    rms_db = librosa.amplitude_to_db(librosa.feature.rms(y=y, hop_length=hop)[0] + 1e-6, ref=np.max)
+
+    n = len(measures)
+    bar_chroma = np.zeros((n, 12), dtype=float)
+    bar_timbre = np.zeros((n, 13), dtype=float)
+
+    bar_starts = [next((t for t in m.beat_times if t is not None), None) for m in measures]
+    valid_durs = [
+        bar_starts[i + 1] - bar_starts[i]
+        for i in range(n - 1)
+        if bar_starts[i] is not None and bar_starts[i + 1] is not None
+    ]
+    med_bar_dur = float(np.median(valid_durs)) if valid_durs else 2.0
+    total_frames = chroma.shape[1]
+
+    for i in range(n):
+        t0 = bar_starts[i]
+        if t0 is None:
+            continue
+        t1 = bar_starts[i + 1] if (i + 1 < n and bar_starts[i + 1] is not None) else (t0 + med_bar_dur)
+        f0 = max(0, int(librosa.time_to_frames(t0, sr=sr, hop_length=hop)))
+        f1 = min(total_frames, int(librosa.time_to_frames(t1, sr=sr, hop_length=hop)))
+        if f1 <= f0:
+            continue
+        c_vec = np.mean(chroma[:, f0:f1], axis=1)
+        c_norm = float(np.linalg.norm(c_vec))
+        if c_norm > 1e-6:
+            bar_chroma[i] = c_vec / c_norm
+        bar_timbre[i, :12] = np.mean(mfcc[:, f0:f1], axis=1)
+        bar_timbre[i, 12] = float(np.mean(rms_db[f0:f1]))
+
+    std = np.std(bar_timbre, axis=0) + 1e-6
+    bar_timbre = (bar_timbre - np.mean(bar_timbre, axis=0)) / std
+    bar_timbre[:, 12] *= 1.4  # emphasize dynamic loudness shifts (quiet verse -> loud chorus)
+    return bar_chroma, bar_timbre
+
+
+def detect_sections(
+    measures: list[MeasureData], mix_path: Path | None = None
+) -> list[tuple[int, int, str]]:
+    """Detect section boundaries, add double barlines + Section A/B/C labels.
+
+    When `mix_path` is available, combines positional Kick/Snare/cymbal groove vectors
+    with full-mix timbre/loudness and harmonic chroma novelty so transitions like
+    Verse -> Chorus (where snare placement or guitar dynamics shift) are caught.
+    """
     n = len(measures)
     if n < 8:
         return []
 
     first_played = next((i for i, m in enumerate(measures) if not m.is_empty), 0)
-    feats = np.stack([_measure_texture(m) for m in measures])  # [n, 6]
+    tex_feats = np.stack([_measure_texture(m) for m in measures])  # [n, 6]
 
-    # Compute 4-bar before vs. 4-bar after median texture distance (robust to 1-bar fills!)
-    novelty = np.zeros(n, dtype=float)
-    for i in range(first_played + 4, n - 3):
-        before = np.median(feats[max(first_played, i - 4) : i], axis=0)
-        after = np.median(feats[i : min(n, i + 4)], axis=0)
-        dist = float(np.linalg.norm(after - before))
+    if mix_path is not None:
+        pos_feats = np.stack([_measure_positional_drums(m) for m in measures])  # [n, 36]
+        bar_chroma, bar_timbre = _extract_mix_bar_features(mix_path, measures)
 
-        # Structural bonuses: crash on Beat 1, or rest-to-play transition
-        if "crash" in measures[i].slots[0]:
-            dist += 0.14
-        if measures[i - 1].is_empty and not measures[i].is_empty:
-            dist += 0.50
-        if not measures[i - 1].is_empty and measures[i].is_empty:
-            dist += 0.35
+        novelty = np.zeros(n, dtype=float)
+        win = 4
+        for i in range(first_played + 1, n - 3):
+            is_rest_edge = measures[i - 1].is_empty != measures[i].is_empty
+            if i < first_played + 3 and not is_rest_edge:
+                continue
+            a0 = max(first_played, i - win)
+            b1 = min(n, i + win)
 
-        novelty[i] = dist
+            # Compare 4-bar windows; taking min with pre-fill window [a0:i-1] avoids 1-bar fill false alarms
+            d_before_full = np.mean(pos_feats[a0:i], axis=0)
+            d_before_nofill = np.mean(pos_feats[a0 : max(a0 + 1, i - 1)], axis=0)
+            d_after = np.mean(pos_feats[i:b1], axis=0)
+            d_drum = min(_cosine_dist(d_before_full, d_after), _cosine_dist(d_before_nofill, d_after))
+
+            c_before = np.mean(bar_chroma[a0:i], axis=0)
+            c_after = np.mean(bar_chroma[i:b1], axis=0)
+            d_chroma = _cosine_dist(c_before, c_after)
+
+            t_before = np.mean(bar_timbre[a0:i], axis=0)
+            t_after = np.mean(bar_timbre[i:b1], axis=0)
+            d_timbre = float(np.linalg.norm(t_after - t_before)) / 4.5
+
+            d_struct = 0.0
+            if "crash" in measures[i].slots[0]:
+                d_struct += 0.14
+            prev_toms = sum(1 for s in measures[i - 1].slots if "tom" in s)
+            if prev_toms >= 2 and "crash" in measures[i].slots[0]:
+                d_struct += 0.14
+            if measures[i - 1].is_empty and not measures[i].is_empty:
+                d_struct += 0.60
+            if not measures[i - 1].is_empty and measures[i].is_empty:
+                d_struct += 0.45
+
+            score = 1.05 * d_drum + 0.60 * d_chroma + 0.48 * d_timbre + d_struct
+            # Ignore tiny-drum live-room timbre jitter unless there is a major energy/structural jump
+            if d_drum < 0.14 and d_timbre < 0.90 and d_struct < 0.35:
+                score = 0.0
+            novelty[i] = score
+
+        thresh = 0.63
+        scan_start = first_played + 1
+    else:
+        # Drum-only fallback: 4-bar before vs. 4-bar after median texture distance
+        novelty = np.zeros(n, dtype=float)
+        for i in range(first_played + 4, n - 3):
+            before = np.median(tex_feats[max(first_played, i - 4) : i], axis=0)
+            after = np.median(tex_feats[i : min(n, i + 4)], axis=0)
+            dist = float(np.linalg.norm(after - before))
+
+            if "crash" in measures[i].slots[0]:
+                dist += 0.14
+            if measures[i - 1].is_empty and not measures[i].is_empty:
+                dist += 0.50
+            if not measures[i - 1].is_empty and measures[i].is_empty:
+                dist += 0.35
+
+            novelty[i] = dist
+        thresh = 0.34
+        scan_start = first_played + 4
+        pos_feats = None
 
     # Pick local peaks >= threshold with at least 4 bars between sections
-    thresh = 0.34
     candidates = [
         (novelty[i], i)
-        for i in range(first_played + 4, n - 3)
+        for i in range(scan_start, n - 3)
         if novelty[i] >= thresh
         and novelty[i] >= novelty[i - 1]
         and novelty[i] >= novelty[i + 1]
@@ -659,30 +788,35 @@ def detect_sections(measures: list[MeasureData]) -> list[tuple[int, int, str]]:
             starts.append(idx)
     starts.sort()
 
-    # Assign reusable letters (Section A, Section B, ...) by comparing section median textures
-    prototypes: list[tuple[str, np.ndarray]] = []
+    # Assign reusable letters (Section A, Section B, ...) using groove texture + positional pattern
+    prototypes: list[tuple[str, np.ndarray, np.ndarray | None]] = []
     sections: list[tuple[int, int, str]] = []
 
     for s_idx, start in enumerate(starts):
         end = starts[s_idx + 1] if s_idx + 1 < len(starts) else n
-        sec_vec = np.median(feats[start:end], axis=0)
+        p_end = end - 1 if (end - start) >= 3 else end
+        tex_vec = np.median(tex_feats[start:p_end], axis=0)
+        pos_vec = np.mean(pos_feats[start:p_end], axis=0) if pos_feats is not None else None
 
-        if np.linalg.norm(sec_vec) < 0.05:
+        if np.linalg.norm(tex_vec) < 0.05:
             label = "Break / Rest"
         else:
             best_label = None
             best_dist = 1e9
-            for proto_lbl, proto_vec in prototypes:
-                d = float(np.linalg.norm(sec_vec - proto_vec))
+            for proto_lbl, p_tex, p_pos in prototypes:
+                d = float(np.linalg.norm(tex_vec - p_tex))
+                if pos_vec is not None and p_pos is not None:
+                    d = 0.65 * d + 0.55 * _cosine_dist(pos_vec, p_pos)
                 if d < best_dist:
                     best_dist = d
                     best_label = proto_lbl
-            if best_label is not None and best_dist < 0.24:
+            match_thresh = 0.22 if pos_feats is not None else 0.24
+            if best_label is not None and best_dist < match_thresh:
                 label = best_label
             else:
                 letter = chr(ord("A") + len(prototypes))
                 label = f"Section {letter}"
-                prototypes.append((label, sec_vec))
+                prototypes.append((label, tex_vec, pos_vec))
 
         measures[start].section_label = label
         if start > first_played:
@@ -1093,6 +1227,126 @@ def write_musicxml(
     return total_notes, colored_notes
 
 
+def _measure_groove_signature(m: MeasureData) -> tuple[frozenset[str], ...]:
+    """Exact 16-slot drum signature of a measure (ignoring confidence values)."""
+    return tuple(frozenset(slot.keys()) for slot in m.slots)
+
+
+def find_repeat_measure_indices(measures: list[MeasureData]) -> set[int]:
+    """Return 0-based indices of measures that are exact one-bar groove repeats of the previous bar.
+
+    Strict safety rules (zero fuzzy similarity thresholds):
+      - Never collapse section starts, empty/pickup bars, flagged bars, or triplet bars
+      - Never collapse bars with toms or Beat-1 crashes (so fills & crashes are never swallowed)
+      - Requires exact 16-slot match on all drum voices against the previous bar
+    """
+    repeat_idxs: set[int] = set()
+    sigs = [_measure_groove_signature(m) for m in measures]
+    for i in range(1, len(measures)):
+        cur = measures[i]
+        prev = measures[i - 1]
+        if cur.is_empty or prev.is_empty:
+            continue
+        if cur.pickup_beats is not None or prev.pickup_beats is not None:
+            continue
+        if cur.flag or prev.flag:
+            continue
+        if cur.section_label is not None:
+            continue
+        if any(bm != "straight" for bm in cur.beat_modes) or any(bm != "straight" for bm in prev.beat_modes):
+            continue
+        if cur.is_loose_hh != prev.is_loose_hh:
+            continue
+        if "crash" in cur.slots[0]:
+            continue
+        if any("tom" in s for s in cur.slots):
+            continue
+        if sigs[i] == sigs[i - 1]:
+            repeat_idxs.add(i)
+    return repeat_idxs
+
+
+def export_mscz_with_repeats(
+    xml_path: Path,
+    mscz_path: Path,
+    measures: list[MeasureData],
+    mscore_bin: str = "/Applications/MuseScore 3.app/Contents/MacOS/mscore",
+) -> int:
+    """Convert .musicxml -> native MuseScore 3 .mscz and inject native <RepeatMeasure> symbols.
+
+    Returns the number of bars collapsed to one-bar repeat symbols.
+    """
+    if not Path(mscore_bin).exists():
+        found = shutil.which("mscore")
+        if not found:
+            raise FileNotFoundError(f"MuseScore 3 CLI not found at {mscore_bin}")
+        mscore_bin = found
+
+    mscz_path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [mscore_bin, "-o", str(mscz_path), str(xml_path)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    repeat_idxs = find_repeat_measure_indices(measures)
+    if not repeat_idxs:
+        return 0
+
+    with zipfile.ZipFile(mscz_path, "r") as zin:
+        entries = {name: zin.read(name) for name in zin.namelist()}
+
+    mscx_name = next(n for n in entries if n.endswith(".mscx"))
+    root = ET.fromstring(entries[mscx_name])
+    staff = root.find(".//Score/Staff[@id='1']")
+    if staff is None:
+        staff = root.find(".//Staff[@id='1']")
+    assert staff is not None, "Could not locate Staff id='1' in .mscx"
+
+    xml_measures = staff.findall("Measure")
+    strip_tags = {"Chord", "Rest", "Tuplet", "Beam"}
+    collapsed = 0
+
+    for idx in sorted(repeat_idxs):
+        if idx >= len(xml_measures):
+            continue
+        voice = xml_measures[idx].find("voice")
+        if voice is None:
+            continue
+        # Preserve non-note elements (BarLine, StaffText, RehearsalMark, etc.), remove note/rest/beam nodes
+        kept_before = []
+        kept_after = []
+        seen_note = False
+        for child in list(voice):
+            voice.remove(child)
+            if child.tag in strip_tags:
+                seen_note = True
+                continue
+            if seen_note or child.tag == "BarLine":
+                kept_after.append(child)
+            else:
+                kept_before.append(child)
+
+        for el in kept_before:
+            voice.append(el)
+        rm = ET.SubElement(voice, "RepeatMeasure")
+        ET.SubElement(rm, "durationType").text = "measure"
+        ET.SubElement(rm, "duration").text = "4/4"
+        for el in kept_after:
+            voice.append(el)
+        collapsed += 1
+
+    ET.indent(root, space="  ")
+    entries[mscx_name] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+    with zipfile.ZipFile(mscz_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for name, data in entries.items():
+            zout.writestr(name, data)
+
+    return collapsed
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Transcribe an isolated drum stem (.wav/.mp3) to a MuseScore 3 .musicxml draft."
@@ -1112,6 +1366,11 @@ def main() -> None:
         type=Path,
         default=Path(__file__).parent / "drumkit_template.xml",
         help="MuseScore 3 drumkit template (.xml or .mxl)",
+    )
+    parser.add_argument(
+        "--mscz",
+        action="store_true",
+        help="Also export a native MuseScore 3 .mscz file with exact one-bar repeat symbols (%%)",
     )
     args = parser.parse_args()
 
@@ -1163,7 +1422,7 @@ def main() -> None:
     )
     q_filled, e_filled = apply_ostinato_prior(measures, probs)
     mark_loose_hihat_runs(measures)
-    sections = detect_sections(measures)
+    sections = detect_sections(measures, mix_path=mix_path)
 
     total_notes, colored_notes = write_musicxml(measures, tempo, title, args.template, out_path)
 
@@ -1180,6 +1439,10 @@ def main() -> None:
     for start_bar, end_bar, lbl in sections:
         print(f"  Bars {start_bar:3d}-{end_bar:3d} ({end_bar - start_bar + 1:2d} bars): {lbl}")
     print(f"Wrote: {out_path} ({time.perf_counter() - t0:.1f}s)")
+    if args.mscz:
+        mscz_path = out_path.with_suffix(".mscz")
+        n_rep = export_mscz_with_repeats(out_path, mscz_path, measures)
+        print(f"Wrote: {mscz_path} (native .mscz with {n_rep} one-bar repeat symbols)")
 
 
 if __name__ == "__main__":
