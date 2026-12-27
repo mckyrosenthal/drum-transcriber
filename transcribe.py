@@ -178,12 +178,57 @@ def classify_crash_vs_ride(strikes: list[DrumStrike], median_ibi: float) -> list
     return strikes
 
 
+def _maybe_double_time_beats(
+    beat_times: np.ndarray,
+    downbeat_times: np.ndarray,
+    strikes: list[DrumStrike],
+    force_double: bool = False,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Double a half-time beat grid when tempo < 95 BPM and snares land predominantly on offbeats (&)."""
+    if len(beat_times) < 8:
+        return beat_times, downbeat_times, False
+
+    median_ibi = float(np.median(np.diff(beat_times)))
+    tempo_val = 60.0 / median_ibi
+
+    should_double = force_double
+    if not should_double and tempo_val < 95.0:
+        onbeat_snares = 0
+        offbeat_snares = 0
+        for s in strikes:
+            if s.drum != "snare":
+                continue
+            k = int(np.searchsorted(beat_times, s.time, side="right")) - 1
+            if 0 <= k < len(beat_times) - 1:
+                dur = beat_times[k + 1] - beat_times[k]
+                if dur <= 0:
+                    continue
+                frac = (s.time - beat_times[k]) / dur
+                if frac <= 0.16 or frac >= 0.84:
+                    onbeat_snares += 1
+                elif 0.34 <= frac <= 0.66:
+                    offbeat_snares += 1
+        if offbeat_snares >= 12 and offbeat_snares >= 1.5 * max(onbeat_snares, 1):
+            should_double = True
+
+    if not should_double:
+        return beat_times, downbeat_times, False
+
+    # Interpolate exact midpoints between every consecutive beat pair
+    mids = 0.5 * (beat_times[:-1] + beat_times[1:])
+    doubled = np.empty(len(beat_times) + len(mids), dtype=float)
+    doubled[0::2] = beat_times
+    doubled[1::2] = mids
+    return doubled, downbeat_times, True
+
+
 def track_beats(
     audio_path: Path,
     strikes: list[DrumStrike],
     bpm_hint: float | None = None,
     use_beat_this: bool = True,
-) -> tuple[float, np.ndarray, np.ndarray]:
+    double_time: bool = False,
+) -> tuple[float, np.ndarray, np.ndarray, bool]:
     """Track dynamic beats and downbeats (Beat This! for full mixes; librosa fallback for drum-only stems)."""
     if use_beat_this:
         f2b = File2Beats(checkpoint_path="final0", device="cpu", dbn=False)
@@ -216,8 +261,12 @@ def track_beats(
             if len(downbeat_times) > 0:
                 downbeat_times = downbeat_times + shift
 
+    beat_times, downbeat_times, was_doubled = _maybe_double_time_beats(
+        beat_times, downbeat_times, strikes, force_double=double_time
+    )
+
     tempo_val = 60.0 / float(np.median(np.diff(beat_times))) if len(beat_times) > 1 else (bpm_hint or 120.0)
-    return tempo_val, beat_times, downbeat_times
+    return tempo_val, beat_times, downbeat_times, was_doubled
 
 
 def find_downbeat_phase(
@@ -1372,6 +1421,11 @@ def main() -> None:
         action="store_true",
         help="Also export a native MuseScore 3 .mscz file with exact one-bar repeat symbols (%%)",
     )
+    parser.add_argument(
+        "--double-time",
+        action="store_true",
+        help="Force doubling the detected beat grid (useful if a track locks at half-time)",
+    )
     args = parser.parse_args()
 
     auto_title, auto_bpm = parse_moises_filename(args.audio)
@@ -1402,12 +1456,15 @@ def main() -> None:
     strikes, probs = detect_drums(args.audio)
     has_mix = mix_path is not None
     beat_source = mix_path if has_mix else args.audio
-    tempo, beat_times, downbeat_times = track_beats(
+    tempo, beat_times, downbeat_times, was_doubled = track_beats(
         beat_source,
         strikes,
         bpm_hint=bpm_hint,
         use_beat_this=has_mix,
+        double_time=args.double_time,
     )
+    if was_doubled:
+        print(f"Half-time beat grid detected -> doubled to ~{tempo:.1f} BPM")
     median_ibi = float(np.median(np.diff(beat_times)))
 
     strikes = classify_hihat_open_closed(args.audio, strikes)
