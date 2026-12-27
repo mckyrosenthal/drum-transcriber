@@ -12,6 +12,7 @@ from pathlib import Path
 
 import librosa
 import numpy as np
+from beat_this.inference import File2Beats
 from scipy.signal import butter, sosfiltfilt
 from adtof_pytorch import (
     FRAME_RNN_THRESHOLDS,
@@ -175,18 +176,30 @@ def classify_crash_vs_ride(strikes: list[DrumStrike], median_ibi: float) -> list
     return strikes
 
 
-def track_beats(audio_path: Path, strikes: list[DrumStrike], bpm_hint: float = 90.0) -> tuple[float, np.ndarray]:
-    """Track dynamic beat times and refine phase against Kick/Snare transients."""
-    y, sr = librosa.load(str(audio_path), sr=22050, mono=True)
-    onset_env = librosa.onset.onset_strength(y=y, sr=sr)
-    tempo, beat_frames = librosa.beat.beat_track(
-        onset_envelope=onset_env,
-        sr=sr,
-        start_bpm=bpm_hint,
-    )
-    tempo_val = float(np.atleast_1d(tempo)[0])
-    beat_times = librosa.frames_to_time(beat_frames, sr=sr)
+def track_beats(
+    audio_path: Path,
+    strikes: list[DrumStrike],
+    bpm_hint: float | None = None,
+    use_beat_this: bool = True,
+) -> tuple[float, np.ndarray, np.ndarray]:
+    """Track dynamic beats and downbeats (Beat This! for full mixes; librosa fallback for drum-only stems)."""
+    if use_beat_this:
+        f2b = File2Beats(checkpoint_path="final0", device="cpu", dbn=False)
+        beat_times, downbeat_times = f2b(str(audio_path))
+        beat_times = np.asarray(beat_times, dtype=float)
+        downbeat_times = np.asarray(downbeat_times, dtype=float)
+    else:
+        y, sr = librosa.load(str(audio_path), sr=22050, mono=True)
+        onset_env = librosa.onset.onset_strength(y=y, sr=sr)
+        _, beat_frames = librosa.beat.beat_track(
+            onset_envelope=onset_env,
+            sr=sr,
+            start_bpm=bpm_hint or 90.0,
+        )
+        beat_times = librosa.frames_to_time(beat_frames, sr=sr)
+        downbeat_times = np.array([], dtype=float)
 
+    # Remove tiny systematic lag by aligning to nearby Kick/Snare transients
     anchor_times = np.array([s.time for s in strikes if s.drum in ("kick", "snare")])
     if len(anchor_times) > 0 and len(beat_times) > 0:
         offsets = []
@@ -196,19 +209,39 @@ def track_beats(audio_path: Path, strikes: list[DrumStrike], bpm_hint: float = 9
             if abs(diff) <= 0.08:
                 offsets.append(diff)
         if offsets:
-            beat_times = beat_times + float(np.median(offsets))
+            shift = float(np.median(offsets))
+            beat_times = beat_times + shift
+            if len(downbeat_times) > 0:
+                downbeat_times = downbeat_times + shift
 
-    return tempo_val, beat_times
+    tempo_val = 60.0 / float(np.median(np.diff(beat_times))) if len(beat_times) > 1 else (bpm_hint or 120.0)
+    return tempo_val, beat_times, downbeat_times
 
 
-def find_downbeat_phase(beat_times: np.ndarray, strikes: list[DrumStrike]) -> int:
-    """Choose beat phase (0..3) that best places Snare on Beats 2 & 4 and Crash/Kick on Beat 1."""
+def find_downbeat_phase(
+    beat_times: np.ndarray,
+    downbeat_times: np.ndarray,
+    strikes: list[DrumStrike],
+    from_full_mix: bool = False,
+) -> int:
+    """Choose beat phase (0..3) using Beat This! downbeats (primary) + backbeat tiebreaker."""
     if len(beat_times) < 8:
         return 0
 
+    # Primary signal: vote from Beat This! neural downbeat predictions
+    db_votes = np.zeros(4, dtype=float)
+    for db in downbeat_times:
+        idx = int(np.argmin(np.abs(beat_times - db)))
+        if abs(beat_times[idx] - db) <= 0.08:
+            db_votes[idx % 4] += 1.0
+
+    # If Beat This! has a clear downbeat consensus (>= 50% of all downbeats on one phase), trust it!
+    if db_votes.sum() >= 4 and (db_votes.max() / db_votes.sum()) >= 0.50:
+        return int(np.argmax(db_votes))
+
+    # Fallback: rock/funk backbeat scoring (Snare on 2 & 4, Crash/Kick on 1)
     scores = np.zeros(4, dtype=float)
     beat_drums: list[set[str]] = [set() for _ in range(len(beat_times))]
-
     for s in strikes:
         idx = int(np.argmin(np.abs(beat_times - s.time)))
         if abs(beat_times[idx] - s.time) <= 0.09:
@@ -241,14 +274,13 @@ def quantize_to_measures(
     strikes: list[DrumStrike],
     downbeat_phase: int,
     from_full_mix: bool = False,
+    allow_pickup: bool = False,
 ) -> list[MeasureData]:
     """Quantize strikes onto a 16th-note grid per 4/4 measure and flag off-grid bars."""
     aligned_beats = beat_times[downbeat_phase:]
     median_ibi = float(np.median(np.diff(aligned_beats)))
 
     # Post-break phase self-consistency safety net (critical when running drum-only without --mix):
-    # If a long silent drum gap (>= 8 beats) caused the beat tracker to drift out of phase,
-    # snap the post-break beats to match the song's pre-break Kick/Snare beat-phase profile.
     if not from_full_mix and len(aligned_beats) >= 24:
         aligned_beats = _fix_post_break_phase(aligned_beats, strikes)
 
@@ -256,13 +288,12 @@ def quantize_to_measures(
 
     measures: list[MeasureData] = []
     if from_full_mix:
-        # Full mix tracks beats from t=0: any beats before downbeat_phase form an explicit pickup bar
+        # With Beat This! neural downbeats on the full mix, downbeat_phase > 0 is a genuine pickup!
         if downbeat_phase > 0:
             measures.append(MeasureData(number=0, pickup_beats=downbeat_phase))
         leading_bars = 0
         bar_offset = len(measures)
     else:
-        # Drum-only stem is silent during guitar intros: estimate leading rest bars from first downbeat
         first_downbeat = float(aligned_beats[0])
         leading_bars = int(round(first_downbeat / (4.0 * median_ibi)))
         measures.extend(MeasureData(number=i + 1) for i in range(leading_bars))
@@ -1110,15 +1141,26 @@ def main() -> None:
     print(f"BPM hint: {bpm_hint:.1f} ({'from CLI' if args.bpm_hint else 'auto-parsed from filename' if auto_bpm else 'default'})")
 
     strikes, probs = detect_drums(args.audio)
-    beat_source = mix_path if mix_path is not None else args.audio
-    tempo, beat_times = track_beats(beat_source, strikes, bpm_hint=bpm_hint)
+    has_mix = mix_path is not None
+    beat_source = mix_path if has_mix else args.audio
+    tempo, beat_times, downbeat_times = track_beats(
+        beat_source,
+        strikes,
+        bpm_hint=bpm_hint,
+        use_beat_this=has_mix,
+    )
     median_ibi = float(np.median(np.diff(beat_times)))
 
     strikes = classify_hihat_open_closed(args.audio, strikes)
     strikes = classify_crash_vs_ride(strikes, median_ibi)
 
-    phase = find_downbeat_phase(beat_times, strikes)
-    measures = quantize_to_measures(beat_times, strikes, phase, from_full_mix=(mix_path is not None))
+    phase = find_downbeat_phase(beat_times, downbeat_times, strikes, from_full_mix=has_mix)
+    measures = quantize_to_measures(
+        beat_times,
+        strikes,
+        phase,
+        from_full_mix=has_mix,
+    )
     q_filled, e_filled = apply_ostinato_prior(measures, probs)
     mark_loose_hihat_runs(measures)
     sections = detect_sections(measures)
